@@ -1,11 +1,38 @@
 import json
 import socket
+import sys
 import threading
 import tkinter as tk
 from tkinter import messagebox, simpledialog
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 HOST_BIND = "0.0.0.0"
 DEFAULT_PORT = 5050
+
+
+def parse_invite_link(link: str) -> tuple[str, int]:
+    parsed = urlsplit(link)
+    if parsed.scheme != "lan-chess" or parsed.netloc != "join":
+        raise ValueError("This is not a valid LAN Chess invite link.")
+
+    params = parse_qs(parsed.query)
+    hosts = params.get("host", [])
+    ports = params.get("port", [])
+    if len(hosts) != 1 or len(ports) != 1:
+        raise ValueError("The invite link must include one host and one port.")
+
+    host = hosts[0].strip()
+    if not host or any(char.isspace() for char in host) or "/" in host:
+        raise ValueError("The invite link contains an invalid host.")
+    try:
+        port = int(ports[0])
+    except ValueError as exc:
+        raise ValueError("The invite link contains an invalid port.") from exc
+    if not 1024 <= port <= 65535:
+        raise ValueError("The invite link port must be between 1024 and 65535.")
+
+    return host, port
+
 
 START_BOARD = [
     ["r", "n", "b", "q", "k", "b", "n", "r"],
@@ -218,7 +245,7 @@ def format_clock(seconds: float) -> str:
 
 
 class LanChessApp:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, join_invite: tuple[str, int] | None = None):
         self.root = root
         self.root.title("LAN Chess")
 
@@ -228,6 +255,7 @@ class LanChessApp:
         self.role = None  # "host" (White) or "client" (Black)
         self.my_white = True
         self.connected = False
+        self.host_port = None
 
         self.board = clone_board(START_BOARD)
         self.white_turn = True
@@ -257,6 +285,10 @@ class LanChessApp:
         self.host_btn.pack(side=tk.LEFT, padx=4)
         self.join_btn = tk.Button(top_frame, text="Join Game (Black)", command=self.start_join)
         self.join_btn.pack(side=tk.LEFT, padx=4)
+        self.invite_btn = tk.Button(
+            top_frame, text="Copy Invite Link", command=self.copy_invite_link, state=tk.DISABLED
+        )
+        self.invite_btn.pack(side=tk.LEFT, padx=4)
 
         # Clocks
         clock_frame = tk.Frame(root)
@@ -288,6 +320,8 @@ class LanChessApp:
         self.update_clock_labels()
         self.root.after(100, self.tick_clock)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        if join_invite:
+            self.root.after(0, lambda: self.start_join(join_invite))
 
     def selected_minutes(self):
         val = self.time_var.get()
@@ -370,10 +404,15 @@ class LanChessApp:
             return
         self.role = "host"
         self.my_white = True
+        self.host_port = port
         self.host_btn.config(state=tk.DISABLED)
         self.join_btn.config(state=tk.DISABLED)
         self.time_menu.config(state=tk.DISABLED)
-        self.status_var.set(f"Hosting on port {port} ({self.time_var.get()})... Waiting for friend.")
+        self.invite_btn.config(state=tk.NORMAL)
+        self.status_var.set(
+            f"Hosting on port {port} ({self.time_var.get()})... Waiting for friend. "
+            f"Forward TCP port {port} on your router for internet play."
+        )
 
         def accept_thread():
             try:
@@ -388,17 +427,26 @@ class LanChessApp:
                 self.listen_loop(conn)
             except OSError as e:
                 if self.running:
-                    self.root.after(0, lambda: self.status_var.set(f"Host error: {e}"))
+                    self.root.after(0, lambda error=str(e): self.status_var.set(f"Host error: {error}"))
 
         threading.Thread(target=accept_thread, daemon=True).start()
 
-    def start_join(self):
-        host_ip = simpledialog.askstring("Host IP", "Enter Host's local IPv4 address:")
-        if not host_ip:
-            return
-        port = simpledialog.askinteger("Host Port", "Port number:", initialvalue=DEFAULT_PORT, minvalue=1024, maxvalue=65535)
-        if not port:
-            return
+    def start_join(self, invite: tuple[str, int] | None = None):
+        if invite is None:
+            host_ip = simpledialog.askstring("Host Address", "Enter Host's local IP address or hostname:")
+            if not host_ip:
+                return
+            port = simpledialog.askinteger(
+                "Host Port", "Port number:", initialvalue=DEFAULT_PORT, minvalue=1024, maxvalue=65535
+            )
+            if not port:
+                return
+        else:
+            host_ip, port = invite
+
+        self.connect_to_host(host_ip.strip(), port)
+
+    def connect_to_host(self, host_ip: str, port: int):
         self.role = "client"
         self.my_white = False
         self.host_btn.config(state=tk.DISABLED)
@@ -415,9 +463,31 @@ class LanChessApp:
                 self.listen_loop(cli)
             except OSError as e:
                 if self.running:
-                    self.root.after(0, lambda: self.status_var.set(f"Connection failed: {e}"))
+                    self.root.after(
+                        0, lambda error=str(e): self.status_var.set(f"Connection failed: {error}")
+                    )
 
         threading.Thread(target=connect_thread, daemon=True).start()
+
+    def copy_invite_link(self):
+        if self.role != "host" or not self.host_port:
+            return
+        host = simpledialog.askstring(
+            "Share Invite",
+            f"Enter the IP address or hostname your friend can reach.\n"
+            f"For internet play, forward TCP port {self.host_port} on your router.",
+        )
+        if not host:
+            return
+        host = host.strip()
+        if not host or any(char.isspace() for char in host) or "/" in host:
+            messagebox.showerror("Invalid Host", "Enter a valid IP address or hostname.")
+            return
+
+        invite = "lan-chess://join?" + urlencode({"host": host, "port": self.host_port})
+        self.root.clipboard_clear()
+        self.root.clipboard_append(invite)
+        self.status_var.set("Invite link copied. Share it with your opponent.")
 
     def listen_loop(self, peer_sock: socket.socket):
         buf = ""
@@ -765,5 +835,11 @@ class LanChessApp:
 
 if __name__ == "__main__":
     root = tk.Tk()
-    app = LanChessApp(root)
+    join_invite = None
+    if len(sys.argv) > 1:
+        try:
+            join_invite = parse_invite_link(sys.argv[1])
+        except ValueError as error:
+            messagebox.showerror("Invalid Invite Link", str(error))
+    app = LanChessApp(root, join_invite=join_invite)
     root.mainloop()
